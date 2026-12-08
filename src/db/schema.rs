@@ -78,7 +78,16 @@ table! {
     }
 }
 
+table! {
+    directory_alias (id) {
+        id -> Integer,
+        name -> Text,
+        directory_id -> Integer,
+    }
+}
+
 joinable!(category -> directory (topdir_id));
 
 allow_tables_to_appear_in_same_query!(category, directory);
 allow_tables_to_appear_in_same_query!(category_directory, directory);
+allow_tables_to_appear_in_same_query!(category_directory, directory_alias);

@@ -1,5 +1,5 @@
 use crate::db::schema::{
-    category, category_directory, directory, file_detail, repository, version,
+    category, category_directory, directory, directory_alias, file_detail, repository, version,
 };
 
 #[derive(Queryable, Identifiable, Associations)]
@@ -20,6 +20,14 @@ pub struct Directory {
     pub files: Option<Vec<u8>>,
     pub readable: Option<bool>,
     pub ctime: Option<i64>,
+}
+
+#[derive(Queryable, Identifiable, Clone, Debug, Eq, PartialEq)]
+#[diesel(table_name = directory_alias)]
+pub struct DirectoryAlias {
+    pub id: i32,
+    pub name: String,
+    pub directory_id: i32,
 }
 
 #[derive(Queryable, Identifiable)]

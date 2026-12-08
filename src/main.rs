@@ -68,6 +68,15 @@ struct CategoryDirectory {
     ctime_changed: bool,
 }
 
+/// A symbolic link found during the scan of a category.
+#[derive(Debug, Clone, PartialEq)]
+struct Symlink {
+    /// Path of the symbolic link relative to the top directory of the category
+    name: String,
+    /// The unresolved content of the symbolic link
+    target: String,
+}
+
 struct UpdateDirectory {
     dir: db::models::Directory,
     ctime_changed: bool,
@@ -1273,6 +1282,160 @@ fn sync_category_directories(
     Ok(())
 }
 
+/// Resolve the content of a symbolic link to a path relative to the top
+/// directory of the category.
+///
+/// Returns `None` for an absolute `target` and for a `target` which points
+/// outside of the top directory of the category.
+fn resolve_symlink(name: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+
+    let mut parts: Vec<&str> = name.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+
+    Some(parts.join("/"))
+}
+
+/// Find the symbolic links which point to a scanned directory.
+///
+/// Returns a map from the name of the symbolic link, including `topdir`, to
+/// the ID of the directory it points to. `cds` needs to have the directory
+/// IDs from the database, so this has to run after
+/// `sync_category_directories()`.
+fn directory_aliases(
+    symlinks: &[Symlink],
+    cds: &HashMap<String, CategoryDirectory>,
+    excludes: &[String],
+    topdir: &str,
+) -> HashMap<String, i32> {
+    let links: HashMap<&str, &str> = symlinks
+        .iter()
+        .map(|s| (s.name.as_str(), s.target.as_str()))
+        .collect();
+    let mut aliases: HashMap<String, i32> = HashMap::new();
+
+    for s in symlinks {
+        if cds.contains_key(&s.name) {
+            continue;
+        }
+
+        let mut name = s.name.clone();
+        let mut resolved: Option<String> = None;
+        // A symbolic link can point to another symbolic link, and such a
+        // chain can be a loop. Stop after eight symbolic links.
+        for _ in 0..8 {
+            let target = match links.get(name.as_str()) {
+                Some(t) => match resolve_symlink(&name, t) {
+                    Some(r) => r,
+                    None => break,
+                },
+                None => break,
+            };
+            if cds.contains_key(&target) {
+                resolved = Some(target);
+                break;
+            }
+            name = target;
+        }
+
+        let target = match resolved {
+            Some(t) => t,
+            None => continue,
+        };
+
+        // An alias makes every directory below its target available below
+        // the name of the symbolic link. A target which contains the
+        // symbolic link, like `latest -> .`, would repeat the whole
+        // directory tree below itself.
+        if target.is_empty() || s.name.starts_with(&format!("{}/", target)) {
+            println!(
+                "Not creating an alias for {}, {} is one of its parent directories",
+                s.name, s.target
+            );
+            continue;
+        }
+
+        let with_topdir = format!("{}{}", topdir, s.name);
+        if is_excluded(with_topdir.clone(), excludes) {
+            continue;
+        }
+
+        aliases.insert(with_topdir, cds[&target].directory_id);
+    }
+
+    aliases
+}
+
+/// Make the table `directory_alias` match `aliases` for the given category.
+///
+/// `aliases` is the result of `directory_aliases()`. An alias of this
+/// category which is in the database but not in `aliases` is deleted, also
+/// without `--delete`. Deleting an alias loses no data, because the next
+/// scan which finds the symbolic link creates the alias again.
+fn sync_directory_aliases(
+    c: &mut PgConnection,
+    cat_id: i32,
+    aliases: &HashMap<String, i32>,
+) -> Result<(), diesel::result::Error> {
+    use db::schema::directory_alias::dsl;
+
+    let existing = db::functions::get_directory_aliases(c, cat_id)?;
+
+    let stale: Vec<i32> = existing
+        .iter()
+        .filter(|e| !aliases.contains_key(&e.name))
+        .map(|e| e.id)
+        .collect();
+
+    if !stale.is_empty() {
+        let delete = diesel::delete(dsl::directory_alias.filter(dsl::id.eq_any(&stale)));
+        debug::STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let debug = diesel::debug_query::<diesel::pg::Pg, _>(&delete);
+        debug::print_step(debug.to_string());
+        delete.execute(c)?;
+    }
+
+    let changed: Vec<_> = aliases
+        .iter()
+        .filter(|(name, directory_id)| {
+            !existing
+                .iter()
+                .any(|e| e.name == **name && e.directory_id == **directory_id)
+        })
+        .map(|(name, directory_id)| (dsl::name.eq(name), dsl::directory_id.eq(directory_id)))
+        .collect();
+
+    if changed.is_empty() {
+        return Ok(());
+    }
+
+    // An alias whose directory is no longer part of the category is not in
+    // `existing`, but its name is still in the table. The upsert moves such
+    // an alias to the new directory.
+    let upsert = diesel::insert_into(dsl::directory_alias)
+        .values(&changed)
+        .on_conflict(dsl::name)
+        .do_update()
+        .set(dsl::directory_id.eq(diesel::upsert::excluded(dsl::directory_id)));
+    debug::STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let debug = diesel::debug_query::<diesel::pg::Pg, _>(&upsert);
+    debug::print_step(debug.to_string());
+    upsert.execute(c)?;
+
+    Ok(())
+}
+
 fn handle_unreadable(cds: &mut HashMap<String, CategoryDirectory>) {
     let mut cds_keys: Vec<String> = cds.keys().cloned().collect();
     cds_keys.sort();
@@ -1363,9 +1526,11 @@ fn scan_local_directory(
     url: &str,
     skip_fftl: bool,
     category_name: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Vec<Symlink>, Box<dyn Error>> {
     use glob::glob;
     use std::os::unix::fs::PermissionsExt;
+
+    let mut symlinks: Vec<Symlink> = Vec::new();
 
     // For "Fedora Linux" category, fullfiletimelist is one directory up
     let fftl_pattern = if category_name == "Fedora Linux" {
@@ -1415,6 +1580,22 @@ fn scan_local_directory(
             if v.len() < 4 {
                 continue;
             }
+            if v[1].starts_with('l') {
+                // A fullfiletimelist-* file does not contain the target of a
+                // symbolic link. Read the target from the file system.
+                let name = match category_name {
+                    "Fedora Linux" => v[3].strip_prefix("linux/"),
+                    _ => Some(v[3]),
+                };
+                if let Some(name) = name {
+                    if let Ok(target) = std::fs::read_link(Path::new(url).join(name)) {
+                        symlinks.push(Symlink {
+                            name: name.to_string(),
+                            target: target.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+            }
             let is_directory = v[1].starts_with('d');
             let path = match category_name {
                 "Fedora Linux" => fedora_linux_path(v[3], is_directory),
@@ -1430,7 +1611,7 @@ fn scan_local_directory(
             add_entry_to_category_directories(info, cds, excludes, topdir);
         }
 
-        return Ok(());
+        return Ok(symlinks);
     }
 
     debug::print_step(format!("Local directory ({}) scan", url));
@@ -1438,6 +1619,26 @@ fn scan_local_directory(
         .into_iter()
         .filter_entry(is_not_hidden)
         .filter_map(|v| v.ok())
+        .inspect(|info| {
+            if !info.path_is_symlink() {
+                return;
+            }
+            let name = info
+                .path()
+                .display()
+                .to_string()
+                .split(topdir)
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+                .get(1)
+                .cloned();
+            if let (Some(name), Ok(target)) = (name, std::fs::read_link(info.path())) {
+                symlinks.push(Symlink {
+                    name,
+                    target: target.to_string_lossy().into_owned(),
+                });
+            }
+        })
         .map(|info| FileInfo {
             is_directory: info.file_type().is_dir(),
             is_readable: (info.metadata().unwrap().permissions().mode() & 0o4) != 0,
@@ -1464,7 +1665,7 @@ fn scan_local_directory(
             add_entry_to_category_directories(x, cds, excludes, topdir);
         });
 
-    Ok(())
+    Ok(symlinks)
 }
 
 fn scan_with_rsync(
@@ -1474,15 +1675,17 @@ fn scan_with_rsync(
     category_rsync_options: &[String],
     rsync_options: &[String],
     url: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Vec<Symlink>, Box<dyn Error>> {
     debug::print_step(format!(
-        "Running rsync -r --no-human-readable {:?} {:?} {}",
+        "Running rsync -r -l --no-human-readable {:?} {:?} {}",
         rsync_options, category_rsync_options, url
     ));
 
     let output = Command::new("rsync")
         // We always need '-r' and '--no-human-readable'
         .arg("-r")
+        // Without '-l' rsync lists a symbolic link without its target.
+        .arg("-l")
         .arg("--no-human-readable")
         .args(rsync_options)
         .args(category_rsync_options)
@@ -1491,8 +1694,25 @@ fn scan_with_rsync(
 
     let pattern = Regex::new(r"([drwSsx-]{10})\s*(.*) (.*) (.*) (.*)")?;
     let readable_pattern = Regex::new(r"^d......r.x").unwrap();
+    // rsync lists a symbolic link as "lrwxrwxrwx 4 2026/11/10 20:43:28 10z -> 10.3".
+    // `pattern` does not match a line which starts with 'l'. A symbolic
+    // link therefore never becomes a file of its parent directory.
+    let symlink_pattern = Regex::new(r"^l\S{9}\s+\d+ \S+ \S+ (.*)$")?;
 
-    String::from_utf8(output?.stdout)?
+    let listing = String::from_utf8(output?.stdout)?;
+
+    let symlinks: Vec<Symlink> = listing
+        .lines()
+        .filter_map(|line| symlink_pattern.captures(line))
+        .filter_map(|info| {
+            info[1].split_once(" -> ").map(|(name, target)| Symlink {
+                name: name.to_string(),
+                target: target.to_string(),
+            })
+        })
+        .collect();
+
+    listing
         .lines()
         .filter_map(|line| pattern.captures(line))
         .map(|info| FileInfo {
@@ -1506,7 +1726,7 @@ fn scan_with_rsync(
             add_entry_to_category_directories(x, cds, excludes, topdir);
         });
 
-    Ok(())
+    Ok(symlinks)
 }
 
 struct Parameters {
@@ -1703,7 +1923,7 @@ fn main() {
         false => format!("{}/", category.topdir),
     };
 
-    if let Err(e) = match config_file_category.r#type.as_str() {
+    let symlinks = match match config_file_category.r#type.as_str() {
         "rsync" => scan_with_rsync(
             &mut cds,
             &excludes,
@@ -1728,9 +1948,12 @@ fn main() {
             process::exit(1);
         }
     } {
-        println!("Scanning {} failed with {}", config_file_category.url, e);
-        process::exit(1);
-    }
+        Ok(s) => s,
+        Err(e) => {
+            println!("Scanning {} failed with {}", config_file_category.url, e);
+            process::exit(1);
+        }
+    };
 
     handle_unreadable(&mut cds);
 
@@ -1745,6 +1968,23 @@ fn main() {
     ) {
         println!("Syncing changes to database failed {}", e);
         process::exit(1);
+    }
+
+    match db::functions::directory_alias_table_exists(&mut connection) {
+        Ok(true) => {
+            let aliases = directory_aliases(&symlinks, &cds, &excludes, &topdir);
+            if let Err(e) = sync_directory_aliases(&mut connection, category.id, &aliases) {
+                println!("Syncing directory aliases to database failed {}", e);
+                process::exit(1);
+            }
+        }
+        Ok(false) => {
+            println!("Table directory_alias does not exist. Not recording symbolic links.")
+        }
+        Err(e) => {
+            println!("Checking for table directory_alias failed {}", e);
+            process::exit(1);
+        }
     }
 
     let repositories = match db::functions::get_repositories(&mut connection) {
