@@ -1839,3 +1839,327 @@ fn scan_local_directory_top_directory_test() {
     assert!(!unreadable[""].readable);
     assert!(!unreadable["releases"].readable);
 }
+
+#[test]
+fn resolve_symlink_test() {
+    assert_eq!(resolve_symlink("10z", "10.3"), Some("10.3".to_string()));
+    assert_eq!(resolve_symlink("10z", "./10.3/"), Some("10.3".to_string()));
+    assert_eq!(
+        resolve_symlink("testing/10z", "10.3"),
+        Some("testing/10.3".to_string())
+    );
+    assert_eq!(
+        resolve_symlink("testing/10z", "../10.3/Everything"),
+        Some("10.3/Everything".to_string())
+    );
+    assert_eq!(resolve_symlink("testing/10z", ".."), Some("".to_string()));
+    assert_eq!(resolve_symlink("10z", "../10.3"), None);
+    assert_eq!(resolve_symlink("testing/10z", "../../10.3"), None);
+    assert_eq!(resolve_symlink("10z", "/srv/pub/epel/10.3"), None);
+}
+
+#[test]
+fn directory_aliases_test() {
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    for (name, id) in [
+        ("", 1),
+        ("10.3", 2),
+        ("10.3/Everything", 3),
+        ("testing", 4),
+        ("testing/10.3", 5),
+    ] {
+        cds.insert(
+            name.to_string(),
+            CategoryDirectory {
+                directory_id: id,
+                ..Default::default()
+            },
+        );
+    }
+
+    let link = |name: &str, target: &str| Symlink {
+        name: name.to_string(),
+        target: target.to_string(),
+    };
+
+    let symlinks = vec![
+        link("10z", "10.3"),
+        // points to another symbolic link
+        link("10", "10z"),
+        link("testing/10z", "10.3"),
+        link("testing/stable", "../10.3/Everything"),
+        // points to a file or to nothing
+        link("latest.rpm", "10.3/Everything/some.rpm"),
+        // points outside of the category
+        link("outside", "../fedora"),
+        link("absolute", "/srv/pub/epel/10.3"),
+        // points to a parent directory
+        link("10.3/self", "."),
+        link("testing/top", ".."),
+        // a loop
+        link("loop1", "loop2"),
+        link("loop2", "loop1"),
+        // excluded
+        link("excluded", "10.3"),
+        // a directory with this name was scanned
+        link("testing", "10.3"),
+    ];
+
+    let aliases = directory_aliases(
+        &symlinks,
+        &cds,
+        &["^pub/epel/excluded".to_string()],
+        "pub/epel/",
+    );
+
+    let mut expected: HashMap<String, i32> = HashMap::new();
+    expected.insert("pub/epel/10z".to_string(), 2);
+    expected.insert("pub/epel/10".to_string(), 2);
+    expected.insert("pub/epel/testing/10z".to_string(), 5);
+    expected.insert("pub/epel/testing/stable".to_string(), 3);
+
+    assert_eq!(aliases, expected);
+}
+
+#[test]
+fn scan_local_directory_symlinks_test() {
+    use std::fs;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let dir = "test/symlinks";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(format!("{}/10.3/Everything", dir)).unwrap();
+    File::create(format!("{}/10.3/Everything/some.rpm", dir)).unwrap();
+    symlink("10.3", format!("{}/10z", dir)).unwrap();
+    symlink("10.3/Everything/some.rpm", format!("{}/latest.rpm", dir)).unwrap();
+
+    let expected = vec![
+        Symlink {
+            name: "10z".to_string(),
+            target: "10.3".to_string(),
+        },
+        Symlink {
+            name: "latest.rpm".to_string(),
+            target: "10.3/Everything/some.rpm".to_string(),
+        },
+    ];
+
+    // Without a fullfiletimelist-* file the directory is walked.
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    let mut symlinks =
+        scan_local_directory(&mut cds, &[], "symlinks/", dir, false, "Test Category").unwrap();
+    symlinks.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(symlinks, expected);
+    // The symbolic link is not followed.
+    assert!(cds.contains_key("10.3/Everything"));
+    assert!(!cds.contains_key("10z"));
+    assert!(!cds.contains_key("10z/Everything"));
+
+    let content = concat!(
+        "[Files]\n",
+        "1621350993\td\t4096\t10.3\n",
+        "1621350993\td\t4096\t10.3/Everything\n",
+        "1621350994\tf\t0\t10.3/Everything/some.rpm\n",
+        "1621350995\tl\t4\t10z\n",
+        "1621350995\tl\t24\tlatest.rpm\n",
+        // This symbolic link does not exist in the file system.
+        "1621350995\tl\t4\tgone\n",
+    );
+    File::create(format!("{}/fullfiletimelist-symlinks", dir))
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    let symlinks =
+        scan_local_directory(&mut cds, &[], "symlinks/", dir, false, "Test Category").unwrap();
+    let _ = fs::remove_dir_all(dir);
+    assert_eq!(symlinks, expected);
+    assert!(cds.contains_key("10.3/Everything"));
+    assert!(!cds.contains_key("10z"));
+
+    let aliases = directory_aliases(&symlinks, &cds, &[], "symlinks/");
+    assert_eq!(aliases.len(), 1);
+    assert!(aliases.contains_key("symlinks/10z"));
+}
+
+#[test]
+fn sync_directory_aliases_test() {
+    use db::schema::directory_alias::dsl;
+
+    let mut c = match get_db_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Database connection failed {}", e);
+            panic!();
+        }
+    };
+
+    // clean tables for test
+    assert!(
+        diesel::delete(db::schema::category_directory::dsl::category_directory)
+            .execute(&mut c)
+            .is_ok()
+    );
+    assert!(diesel::delete(db::schema::directory::dsl::directory)
+        .execute(&mut c)
+        .is_ok());
+    assert!(diesel::delete(dsl::directory_alias).execute(&mut c).is_ok());
+
+    let mut dirs = db::functions::get_directories(&mut c, 37);
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    cds.insert("10.3".to_string(), CategoryDirectory::default());
+    cds.insert("10.4".to_string(), CategoryDirectory::default());
+    assert!(
+        sync_category_directories(&mut c, "pub/epel/".to_string(), 37, &mut dirs, &mut cds).is_ok()
+    );
+    let id_103 = cds["10.3"].directory_id;
+    let id_104 = cds["10.4"].directory_id;
+    assert_ne!(id_103, id_104);
+
+    let load = |c: &mut PgConnection| {
+        let mut aliases: Vec<(String, i32)> = db::functions::get_directory_aliases(c, 37)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.name, a.directory_id))
+            .collect();
+        aliases.sort();
+        aliases
+    };
+
+    let link = |name: &str, target: &str| Symlink {
+        name: name.to_string(),
+        target: target.to_string(),
+    };
+
+    assert!(db::functions::directory_alias_table_exists(&mut c).unwrap());
+
+    let mut symlinks = vec![link("10z", "10.3"), link("10s", "10.4")];
+    let aliases = directory_aliases(&symlinks, &cds, &[], "pub/epel/");
+    assert!(sync_directory_aliases(&mut c, 37, &aliases).is_ok());
+    assert_eq!(
+        load(&mut c),
+        vec![
+            ("pub/epel/10s".to_string(), id_104),
+            ("pub/epel/10z".to_string(), id_103)
+        ]
+    );
+    // The aliases belong to category 37 only.
+    assert!(db::functions::get_directory_aliases(&mut c, 38)
+        .unwrap()
+        .is_empty());
+
+    // A second run with the same symbolic links changes nothing.
+    let ids_before: Vec<i32> = db::functions::get_directory_aliases(&mut c, 37)
+        .unwrap()
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    assert!(sync_directory_aliases(&mut c, 37, &aliases).is_ok());
+    let ids_after: Vec<i32> = db::functions::get_directory_aliases(&mut c, 37)
+        .unwrap()
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ids_before, ids_after);
+
+    // 10z now points to 10.4 and 10s is gone.
+    symlinks = vec![link("10z", "10.4")];
+    let aliases = directory_aliases(&symlinks, &cds, &[], "pub/epel/");
+    assert!(sync_directory_aliases(&mut c, 37, &aliases).is_ok());
+    assert_eq!(load(&mut c), vec![("pub/epel/10z".to_string(), id_104)]);
+
+    // An alias which points to a directory outside of the category is not
+    // returned by get_directory_aliases(). Its name is updated in place.
+    assert!(
+        diesel::sql_query("INSERT INTO directory (name) VALUES ('pub/other')")
+            .execute(&mut c)
+            .is_ok()
+    );
+    let id_other = db::schema::directory::dsl::directory
+        .select(db::schema::directory::dsl::id)
+        .filter(db::schema::directory::dsl::name.eq("pub/other"))
+        .get_result::<i32>(&mut c)
+        .unwrap();
+    assert!(diesel::update(dsl::directory_alias)
+        .set(dsl::directory_id.eq(id_other))
+        .execute(&mut c)
+        .is_ok());
+    assert!(load(&mut c).is_empty());
+    assert!(sync_directory_aliases(&mut c, 37, &aliases).is_ok());
+    assert_eq!(load(&mut c), vec![("pub/epel/10z".to_string(), id_104)]);
+    assert_eq!(
+        dsl::directory_alias.count().get_result::<i64>(&mut c),
+        Ok(1)
+    );
+
+    // No symbolic links removes all aliases of the category.
+    assert!(sync_directory_aliases(&mut c, 37, &HashMap::new()).is_ok());
+    assert!(load(&mut c).is_empty());
+
+    // A database which has not been migrated has no table directory_alias.
+    assert!(
+        diesel::sql_query("ALTER TABLE directory_alias RENAME TO directory_alias_renamed")
+            .execute(&mut c)
+            .is_ok()
+    );
+    let exists = db::functions::directory_alias_table_exists(&mut c);
+    assert!(
+        diesel::sql_query("ALTER TABLE directory_alias_renamed RENAME TO directory_alias")
+            .execute(&mut c)
+            .is_ok()
+    );
+    assert_eq!(exists, Ok(false));
+}
+
+#[test]
+fn scan_with_rsync_symlinks_test() {
+    use std::fs;
+    use std::fs::File;
+    use std::os::unix::fs::symlink;
+
+    let dir = "test/rsync-symlinks";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(format!("{}/10.3/Everything", dir)).unwrap();
+    fs::create_dir_all(format!("{}/testing/10.3", dir)).unwrap();
+    File::create(format!("{}/10.3/Everything/some.rpm", dir)).unwrap();
+    symlink("10.3", format!("{}/10z", dir)).unwrap();
+    symlink("../10.3/Everything", format!("{}/testing/stable", dir)).unwrap();
+    symlink("10.3/Everything/some.rpm", format!("{}/latest.rpm", dir)).unwrap();
+
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    // The trailing slash makes rsync list paths relative to the directory.
+    let result = scan_with_rsync(&mut cds, &[], "pub/epel/", &[], &[], &format!("{}/", dir));
+    let _ = fs::remove_dir_all(dir);
+    let mut symlinks = result.unwrap();
+    symlinks.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let link = |name: &str, target: &str| Symlink {
+        name: name.to_string(),
+        target: target.to_string(),
+    };
+    assert_eq!(
+        symlinks,
+        vec![
+            link("10z", "10.3"),
+            link("latest.rpm", "10.3/Everything/some.rpm"),
+            link("testing/stable", "../10.3/Everything"),
+        ]
+    );
+
+    // A symbolic link is neither a directory nor a file of its parent.
+    assert!(cds.contains_key("10.3/Everything"));
+    assert!(!cds.contains_key("10z"));
+    assert!(!cds.keys().any(|k| k.contains("->")));
+    assert!(!cds.values().any(|cd| cd
+        .files
+        .iter()
+        .any(|f| f.name.contains("10z") || f.name.contains("latest.rpm"))));
+
+    let aliases = directory_aliases(&symlinks, &cds, &[], "pub/epel/");
+    assert_eq!(aliases.len(), 2);
+    assert!(aliases.contains_key("pub/epel/10z"));
+    assert!(aliases.contains_key("pub/epel/testing/stable"));
+}

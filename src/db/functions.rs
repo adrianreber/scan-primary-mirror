@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use crate::db::models::{Arch, CategoryDirectory, Directory, FileDetail, Repository, Version};
+use crate::db::models::{
+    Arch, CategoryDirectory, Directory, DirectoryAlias, FileDetail, Repository, Version,
+};
 use crate::debug::*;
 
 use diesel::pg::PgConnection;
@@ -144,6 +146,43 @@ pub fn get_directories(c: &mut PgConnection, cat_id: i32) -> Vec<Directory> {
     query
         .load::<Directory>(c)
         .expect("Error loading directories")
+}
+
+/// Check if the table `directory_alias` exists.
+///
+/// A MirrorManager database which has not been migrated yet does not have
+/// the table.
+pub fn directory_alias_table_exists(c: &mut PgConnection) -> Result<bool, diesel::result::Error> {
+    let query = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+        "to_regclass('directory_alias') IS NOT NULL",
+    ));
+    let debug = diesel::debug_query::<diesel::pg::Pg, _>(&query);
+    print_step(debug.to_string());
+    query.get_result::<bool>(c)
+}
+
+/// Get the directory aliases which point to a directory of the given category.
+pub fn get_directory_aliases(
+    c: &mut PgConnection,
+    cat_id: i32,
+) -> Result<Vec<DirectoryAlias>, diesel::result::Error> {
+    use crate::db::schema::category_directory;
+    use crate::db::schema::directory_alias;
+
+    let subselect = category_directory::dsl::category_directory
+        .select(category_directory::dsl::directory_id)
+        .filter(category_directory::dsl::category_id.eq(cat_id));
+
+    let query = directory_alias::dsl::directory_alias
+        .select((
+            directory_alias::dsl::id,
+            directory_alias::dsl::name,
+            directory_alias::dsl::directory_id,
+        ))
+        .filter(directory_alias::dsl::directory_id.eq_any(subselect));
+    let debug = diesel::debug_query::<diesel::pg::Pg, _>(&query);
+    print_step(debug.to_string());
+    query.load::<DirectoryAlias>(c)
 }
 
 /// This retrieves the list of which directory belongs to given category.

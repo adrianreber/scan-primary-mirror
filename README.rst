@@ -22,6 +22,32 @@ If a *repository* is found `scan-primary-mirror` will retrieve different
 hashsums of the `repomd.xml` file which is then used by the
 `mirrorlist-server` to create *metalinks* for YUM/DNF clients.
 
+Symbolic links
+--------------
+
+`scan-primary-mirror` does not follow symbolic links. It records each
+symbolic link which points to a directory of the same category in the table
+``directory_alias``. For ``pub/epel/10z -> 10.3`` the table contains the name
+``pub/epel/10z`` and the ID of the directory ``pub/epel/10.3``. An alias is
+removed as soon as the symbolic link is gone. A symbolic link which points to
+a file, to a parent directory or outside of the category is ignored.
+
+The table has the following layout::
+
+  CREATE TABLE directory_alias (
+      id serial PRIMARY KEY,
+      name text NOT NULL UNIQUE,
+      directory_id integer NOT NULL REFERENCES directory (id) ON DELETE CASCADE
+  );
+
+If the table does not exist, `scan-primary-mirror` prints a message and
+records no symbolic links.
+
+For a category of type ``rsync`` the targets of the symbolic links are taken
+from the rsync listing, which `scan-primary-mirror` requests with ``-l``. For
+a category of type ``directory`` the targets are read from the file system,
+also if a ``fullfiletimelist-*`` file is used.
+
 Running tests
 -------------
 
