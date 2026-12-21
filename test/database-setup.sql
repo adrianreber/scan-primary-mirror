@@ -28,6 +28,14 @@ CREATE TABLE directory_alias (
     directory_id integer NOT NULL REFERENCES directory (id) ON DELETE CASCADE
 );
 
+DROP TABLE category;
+CREATE TABLE category (
+    id serial PRIMARY KEY,
+    name text NOT NULL UNIQUE,
+    product_id integer,
+    topdir_id integer
+);
+
 DROP TABLE category_directory;
 CREATE TABLE category_directory (
     category_id integer NOT NULL,

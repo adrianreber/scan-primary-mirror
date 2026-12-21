@@ -13,7 +13,7 @@ table! {
         id -> Integer,
         name -> Text,
         topdir_id -> Integer,
-        product_id -> Integer,
+        product_id -> Nullable<Integer>,
     }
 }
 
@@ -35,8 +35,8 @@ table! {
 table! {
     version (id) {
         id -> Integer,
-        name -> Text,
-        product_id -> Integer,
+        name -> Nullable<Text>,
+        product_id -> Nullable<Integer>,
         is_test -> Bool,
         sortorder -> Integer,
         display -> Bool,

@@ -318,7 +318,17 @@ fn guess_ver_arch_from_path(
 
             let debug = diesel::debug_query::<diesel::pg::Pg, _>(&insert);
             debug::print_step(debug.to_string());
-            let result = insert.get_results::<db::models::InsertVersion>(c)?;
+            let result = insert
+                .returning((
+                    db::schema::version::dsl::id,
+                    db::schema::version::dsl::name.assume_not_null(),
+                    db::schema::version::dsl::product_id.assume_not_null(),
+                    db::schema::version::dsl::is_test,
+                    db::schema::version::dsl::sortorder,
+                    db::schema::version::dsl::display,
+                    db::schema::version::dsl::ordered_mirrorlist,
+                ))
+                .get_results::<db::models::InsertVersion>(c)?;
 
             versions.push(db::models::Version {
                 id: result[0].id,
@@ -904,12 +914,20 @@ fn find_repositories(p: &mut FindRepositories) -> Result<usize, Box<dyn Error>> 
                 }
             }
 
+            let Some(product_id) = p.cat.product_id else {
+                println!(
+                    "Category {} has no product. No version for {}",
+                    p.cat.name, with_topdir
+                );
+                println!("Not creating repository in database");
+                continue;
+            };
             let (version_name, version_id, arch_id) = guess_ver_arch_from_path(
                 p.c,
                 with_topdir.clone(),
                 &arches,
                 &mut versions,
-                p.cat.product_id,
+                product_id,
                 p.test_paths,
                 p.do_not_display_paths,
             )?;
@@ -1819,7 +1837,7 @@ fn main() {
         id: -1,
         name: "".to_string(),
         topdir: "".to_string(),
-        product_id: -1,
+        product_id: None,
     };
 
     let params = setup_params();

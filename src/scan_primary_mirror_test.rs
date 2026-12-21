@@ -619,8 +619,8 @@ fn get_insert_versions(
     use crate::db::schema::version::dsl::*;
     let query = version.select((
         id,
-        name,
-        product_id,
+        name.assume_not_null(),
+        product_id.assume_not_null(),
         is_test,
         sortorder,
         display,
@@ -1396,7 +1396,7 @@ fn find_repositories_test() {
         id: 1,
         name: "Category".to_string(),
         topdir: "".to_string(),
-        product_id: 5,
+        product_id: Some(5),
     };
 
     let repositories = vec![db::models::Repository {
@@ -1496,7 +1496,7 @@ fn find_repositories_no_prefix_test() {
         id: 1,
         name: "Category".to_string(),
         topdir: "pub/test/".to_string(),
-        product_id: 5,
+        product_id: Some(5),
     };
 
     let rms = vec![settings::RepositoryMapping {
@@ -1630,7 +1630,7 @@ fn find_repositories_existing_name_test() {
         id: 1,
         name: "Category".to_string(),
         topdir: "pub/test/".to_string(),
-        product_id: 5,
+        product_id: Some(5),
     };
 
     let rms = vec![settings::RepositoryMapping {
@@ -2162,4 +2162,185 @@ fn scan_with_rsync_symlinks_test() {
     assert_eq!(aliases.len(), 2);
     assert!(aliases.contains_key("pub/epel/10z"));
     assert!(aliases.contains_key("pub/epel/testing/stable"));
+}
+
+#[test]
+fn get_categories_null_product_test() {
+    let mut c = match get_db_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Database connection failed {}", e);
+            panic!();
+        }
+    };
+
+    assert!(diesel::sql_query("DELETE FROM category")
+        .execute(&mut c)
+        .is_ok());
+    assert!(
+        diesel::delete(db::schema::category_directory::dsl::category_directory)
+            .execute(&mut c)
+            .is_ok()
+    );
+    assert!(diesel::delete(db::schema::directory::dsl::directory)
+        .execute(&mut c)
+        .is_ok());
+
+    assert!(diesel::sql_query(
+        "INSERT INTO directory (id, name) VALUES (9001, 'pub/epel'), (9002, 'pub/centos')"
+    )
+    .execute(&mut c)
+    .is_ok());
+    assert!(diesel::sql_query(
+        "INSERT INTO category (id, name, product_id, topdir_id) VALUES \
+         (4, 'Fedora EPEL', 1, 9001), (17, 'CentOS', NULL, 9002)"
+    )
+    .execute(&mut c)
+    .is_ok());
+
+    let mut categories: Vec<(i32, String, String, Option<i32>)> =
+        db::functions::get_categories(&mut c)
+            .into_iter()
+            .map(|c| (c.id, c.name, c.topdir, c.product_id))
+            .collect();
+    categories.sort();
+    assert_eq!(
+        categories,
+        vec![
+            (
+                4,
+                "Fedora EPEL".to_string(),
+                "pub/epel".to_string(),
+                Some(1)
+            ),
+            (17, "CentOS".to_string(), "pub/centos".to_string(), None),
+        ]
+    );
+
+    assert!(diesel::sql_query("DELETE FROM category")
+        .execute(&mut c)
+        .is_ok());
+    assert!(diesel::delete(db::schema::directory::dsl::directory)
+        .execute(&mut c)
+        .is_ok());
+}
+
+#[test]
+fn get_versions_null_columns_test() {
+    let mut c = match get_db_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Database connection failed {}", e);
+            panic!();
+        }
+    };
+
+    assert!(diesel::delete(db::schema::version::dsl::version)
+        .execute(&mut c)
+        .is_ok());
+    assert!(diesel::sql_query(
+        "INSERT INTO version (name, product_id, is_test, display, ordered_mirrorlist, sortorder) \
+         VALUES ('10.3', 1, false, true, true, 0), (NULL, 1, false, true, true, 0), \
+         ('10.4', NULL, false, true, true, 0)"
+    )
+    .execute(&mut c)
+    .is_ok());
+
+    let versions = db::functions::get_versions(&mut c).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].name, "10.3");
+    assert_eq!(versions[0].product_id, 1);
+
+    assert!(diesel::delete(db::schema::version::dsl::version)
+        .execute(&mut c)
+        .is_ok());
+}
+
+#[test]
+fn find_repositories_no_product_test() {
+    let mut c = match get_db_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Database connection failed {}", e);
+            panic!();
+        }
+    };
+
+    // clean tables for test
+    assert!(diesel::delete(db::schema::version::dsl::version)
+        .execute(&mut c)
+        .is_ok());
+    assert!(diesel::delete(db::schema::repository::dsl::repository)
+        .execute(&mut c)
+        .is_ok());
+    assert!(diesel::delete(db::schema::arch::dsl::arch)
+        .execute(&mut c)
+        .is_ok());
+
+    assert!(diesel::insert_into(db::schema::arch::dsl::arch)
+        .values(db::schema::arch::dsl::name.eq("x86_64"))
+        .execute(&mut c)
+        .is_ok());
+
+    let mut cds: HashMap<String, CategoryDirectory> = HashMap::new();
+    for dir in ["mapped/43/x86_64/os", "mapped/43/x86_64/os/repodata"] {
+        cds.insert(
+            dir.to_string(),
+            CategoryDirectory {
+                ctime_changed: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    // With a product the same directories and the same mapping create the
+    // repository "pub/test/mapped/43/x86_64/os" and the version "43". See
+    // find_repositories_no_prefix_test().
+    let category = db::functions::Category {
+        id: 1,
+        name: "Category".to_string(),
+        topdir: "pub/test/".to_string(),
+        product_id: None,
+    };
+
+    let rms = vec![settings::RepositoryMapping {
+        regex: "^pub/test/mapped/".to_string(),
+        prefix: "mapped".to_string(),
+        version_prefix: None,
+    }];
+
+    let mut fds: Vec<db::models::FileDetail> = Vec::new();
+    let mut find_parameter = FindRepositories {
+        c: &mut c,
+        cds: &mut cds,
+        checksum_base: Some("test/no-prefix/".to_string()),
+        top: "pub/test/".to_string(),
+        cat: &category,
+        repos: &[],
+        rms: &rms,
+        fds: &mut fds,
+        skip_paths: &[],
+        test_paths: &[],
+        skip_repository_paths: &[],
+        do_not_display_paths: &[],
+        backend: "directory".to_string(),
+        aliases: &[],
+    };
+    if let Err(e) = find_repositories(&mut find_parameter) {
+        println!("Creating repositories in database failed {}", e);
+        panic!();
+    }
+
+    assert_eq!(
+        db::schema::repository::dsl::repository
+            .count()
+            .get_result::<i64>(&mut c),
+        Ok(0)
+    );
+    assert_eq!(
+        db::schema::version::dsl::version
+            .count()
+            .get_result::<i64>(&mut c),
+        Ok(0)
+    );
 }
