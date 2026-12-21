@@ -13,7 +13,8 @@ pub struct Category {
     pub id: i32,
     pub name: String,
     pub topdir: String,
-    pub product_id: i32,
+    // MirrorManager2 allows a category without a product.
+    pub product_id: Option<i32>,
 }
 
 /// Retrieve the list of architectures from the database
@@ -32,7 +33,17 @@ pub fn get_arches(c: &mut PgConnection) -> Result<Vec<Arch>, diesel::result::Err
 /// If a new version if found that new version will be added to the database
 pub fn get_versions(c: &mut PgConnection) -> Result<Vec<Version>, diesel::result::Error> {
     use crate::db::schema::version::dsl::*;
-    let query = version.select((id, name, product_id, is_test));
+    // MirrorManager2 allows a version without a name or without a product.
+    // Such a version cannot match the path of a repository.
+    let query = version
+        .filter(name.is_not_null())
+        .filter(product_id.is_not_null())
+        .select((
+            id,
+            name.assume_not_null(),
+            product_id.assume_not_null(),
+            is_test,
+        ));
     let debug = diesel::debug_query::<diesel::pg::Pg, _>(&query);
     print_step(debug.to_string());
     query.load::<Version>(c)
